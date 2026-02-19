@@ -37,9 +37,6 @@ use std::{
 };
 
 use deadpool::managed;
-#[cfg(not(target_arch = "wasm32"))]
-use tokio::spawn;
-use tokio::task::JoinHandle;
 use tokio_postgres::{
     Client as PgClient, Config as PgConfig, Error, IsolationLevel, Statement,
     Transaction as PgTransaction, TransactionBuilder as PgTransactionBuilder, types::Type,
@@ -61,6 +58,8 @@ pub use self::config::{
 pub use self::generic_client::GenericClient;
 
 pub use deadpool::managed::reexports::*;
+use ntex_rt::JoinHandle;
+
 deadpool::managed_reexports!(
     "tokio_postgres",
     Manager,
@@ -180,7 +179,7 @@ impl managed::Manager for Manager {
 /// server via `tokio_postgres`.
 pub trait Connect: Sync + Send {
     /// Establishes a new `tokio_postgres` connection, returning
-    /// the associated `Client` and a `JoinHandle` to a tokio task
+    /// the associated `Client` and a `JoinHandle` to an ntex task
     /// for processing the connection.
     fn connect(
         &self,
@@ -220,11 +219,11 @@ where
         Box::pin(async move {
             let fut = pg_config.connect(tls);
             let (client, connection) = fut.await?;
-            let conn_task = spawn(async move {
+            let conn_task = ntex_rt::Runtime::with_current(|rt| rt.spawn(async move {
                 if let Err(e) = connection.await {
                     tracing::warn!(target: "deadpool.postgres", "Connection error: {}", e);
                 }
-            });
+            }));
             Ok((client, conn_task))
         })
     }
@@ -413,7 +412,7 @@ pub struct ClientWrapper {
 
     /// A handle to the connection task that should be aborted when the client
     /// wrapper is dropped.
-    conn_task: JoinHandle<()>,
+    conn_task: Option<JoinHandle<()>>,
 
     /// [`StatementCache`] of this client.
     pub statement_cache: Arc<StatementCache>,
@@ -426,7 +425,7 @@ impl ClientWrapper {
     pub fn new(client: PgClient, conn_task: JoinHandle<()>) -> Self {
         Self {
             client,
-            conn_task,
+            conn_task: Some(conn_task),
             statement_cache: Arc::new(StatementCache::new()),
         }
     }
@@ -485,7 +484,9 @@ impl DerefMut for ClientWrapper {
 
 impl Drop for ClientWrapper {
     fn drop(&mut self) {
-        self.conn_task.abort()
+        if let Some(conn_task) = self.conn_task.take() {
+            conn_task.cancel()
+        }
     }
 }
 
